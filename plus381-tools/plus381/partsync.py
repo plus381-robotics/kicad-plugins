@@ -380,11 +380,12 @@ def git_exe(cfg):
     return exe
 
 
-# GitHub refused the login. "could not read Username": GitHub answered 401
-# and Git, not allowed to ask for a login itself, gave up.
+# GitHub refused the login. "could not read Username" / "unable to get
+# password from user" (newer Git): GitHub answered 401 and Git, not allowed
+# to ask for a login itself, gave up.
 _AUTH_FAILED = re.compile(r"authentication failed|invalid username or password|bad credentials|"
                           r"returned error: 40[13]|could not read (username|password)|"
-                          r"terminal prompts disabled", re.I)
+                          r"unable to get (username|password)|terminal prompts disabled", re.I)
 
 
 def git(cfg, *args, check=True, timeout=600):
