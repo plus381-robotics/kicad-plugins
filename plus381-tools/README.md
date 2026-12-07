@@ -24,8 +24,8 @@ log in once from inside KiCad (see *Logging in* below).
    **Install**, then **Apply Pending Changes**.
 3. Open the PCB Editor. Three new toolbar buttons appear on the right:
    **Import part**, **Library status** and **Publish**. Click any of them:
-   the **Setup** window opens. Check the folder, your name and your GitHub
-   e-mail, and click **Set up**.
+   the **Setup** window opens. Check the folder and click **Set up**. No
+   account is needed here; you log in to GitHub only when you first publish.
 4. **Close KiCad completely and open it again.** All `Plus381_*` libraries now
    appear in the symbol and footprint choosers of every project.
 
@@ -56,6 +56,10 @@ buttons to have run once first (KiCad installs the LCSC converter for them).
   pick `C:\Program Files\KiCad\10.0\bin\pythonw.exe`), close KiCad, delete
   `%LOCALAPPDATA%\KiCad\10.0\python-environments\com.plus381.tools` and
   start KiCad again.
+* **A GitHub login window you don't recognise** (Git Credential Manager,
+  GitHub Desktop, a keychain question): it doesn't come from Plus381 Tools
+  0.7.2 or newer, which never lets Git ask for a login. The plugin's only
+  login is the code window described under *Logging in*.
 * **Publish says "Nothing to publish" after an edit:** see *Fix or improve a
   part* below; the Publish window also lists the likely reason.
 
@@ -78,17 +82,26 @@ folder). Your other new or changed parts are published either way.
 
 The first time you click **Publish**, the plugin asks you to log in:
 
-1. A window shows a code like `WDJB-MJHT` and your browser opens
-   github.com/login/device.
-2. Enter the code and click **Authorize**. KiCad continues by itself.
+1. Your browser opens github.com/login/device and a window shows a code
+   like `WDJB-MJHT`, already copied.
+2. Paste the code, click **Continue** and **Authorize**. KiCad continues by
+   itself. Your name and e-mail for the changes come from that GitHub
+   account.
+
+This is the plugin's only login. Git never asks for one itself while the
+plugin runs it: no Git Credential Manager, GitHub Desktop or keychain
+window, and a login made in one of those is not used by the plugin.
 
 You log in once per computer. GitHub doesn't expire this login; it lasts
 until you click **Log out** (or revoke it on GitHub). The plugin keeps it
 itself, in its settings folder: encrypted for your Windows user on Windows,
 in a file only you can read on macOS/Linux. It is handed to Git only for the
 plugin's own commands, so other tools (GitHub Desktop, VS Code, Git
-Credential Manager) can't replace or remove it. **Library status** shows who
-is logged in and has **Log in to GitHub** / **Log out** buttons.
+Credential Manager) can't replace or remove it. **Library status** asks
+GitHub whether the saved login still works, shows who is logged in, and
+offers **Log in to GitHub** only when you need to (otherwise **Log out**).
+Every login makes a new one on GitHub, and GitHub keeps only ten, so there
+is no reason to log in again while Library status says the login works.
 
 The plugin asks you to log in again only when the saved login is really
 gone: you logged out, the file can't be read any more (another Windows
@@ -96,7 +109,9 @@ account, a reinstalled Windows), or GitHub itself rejects it (you revoked it
 under *Settings → Applications → Authorized OAuth Apps*, or logged in more
 than ten times, after which GitHub drops the oldest login). Being offline or
 a GitHub error never counts as logged out. Whenever it does ask, the
-question says why, and the reason is written to `plugin.log`.
+question says why, and the reason is written to `plugin.log`. Getting new
+parts never needs the login: if GitHub rejects it, the plugin reads the
+public library without it and Library status says so.
 
 * **Members of plus381-robotics** publish straight into the team library.
 * **Anyone else** (alumni, other teams) can publish too: the plugin creates
@@ -217,7 +232,7 @@ tests/                   tests (standard library only; need Git, not KiCad)
    client secret is used or needed.
 
 The plugin asks for the `public_repo` scope: enough to push to `kicad-parts`,
-fork it and open pull requests. Until `CLIENT_ID` is set, Publish falls back to
-whatever login Git already has (e.g. Git Credential Manager on Windows).
+fork it and open pull requests. Without `CLIENT_ID` nobody can publish to a library
+on GitHub (the plugin never lets Git use its own login there).
 For tests, `PLUS381_GITHUB_CLIENT_ID`, `PLUS381_GITHUB_WEB` and
 `PLUS381_GITHUB_API` override the client ID and GitHub addresses.

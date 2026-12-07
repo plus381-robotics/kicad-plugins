@@ -1,9 +1,9 @@
 """GitHub login from inside KiCad (OAuth device flow) and the few API calls
 the plugin needs: who am I, may I push, fork, open a pull request.
 
-The login token is handed to Git's own credential storage (Windows
-Credential Manager, macOS Keychain, or a private file on Linux), so plain
-`git push` uses it and the user never types a password.
+The login is the only one the plugin uses. It is kept in the plugin's own
+settings folder (see partsync.save_token) and handed to Git only for the
+plugin's own commands; Git itself is never allowed to ask for a login.
 """
 
 import http.client
@@ -197,6 +197,7 @@ def save_token(cfg, login, token):
     partsync.save_token(token)
     cfg = partsync.load_config()
     cfg["github_login"] = login
+    cfg.pop("login_problem", None)
     partsync.save_config(cfg)
 
 
@@ -205,10 +206,14 @@ def get_token(cfg):
     if token:
         return token
     # Logins from plugin versions before 0.6 live in Git's credential store:
-    # move them to the plugin's own store.
-    login = partsync.load_config().get("github_login")
-    if not login:
+    # move them to the plugin's own store. Looked for once only: asking the
+    # credential store can open a keychain window on macOS.
+    c = partsync.load_config()
+    login = c.get("github_login")
+    if not login or c.get("old_login_checked"):
         return None
+    c["old_login_checked"] = True
+    partsync.save_config(c)
     try:
         token = _git_cred(cfg, "fill", {"protocol": "https", "host": HOST, "username": login}).get("password")
         if token:
@@ -228,6 +233,13 @@ LOGIN_PROBLEMS = {
                "the oldest login. You need to log in once more.",
 }
 
+# One line for Library status.
+LOGIN_SHORT = {
+    "none": "not logged in (only needed to publish)",
+    "unreadable": "saved login can't be read: Log in to GitHub to publish",
+    "revoked": "GitHub rejected the saved login: Log in to GitHub to publish",
+}
+
 
 def check_login(cfg):
     """The login saved on this computer, for publishing.
@@ -242,14 +254,23 @@ def check_login(cfg):
     if not token and state == "none":
         token = get_token(cfg)  # a login from a version before 0.6
     if not token:
+        if state == "none" and partsync.load_config().get("login_problem") == "revoked":
+            state = "revoked"  # dropped earlier, see below
         return None, None, state, detail
     remembered = partsync.load_config().get("publish_mode") or "direct"
     try:
         mode = publish_mode(token)
-    except NetworkError:
-        return token, remembered, None, ""
+    except NetworkError as e:
+        return token, remembered, None, str(e)
     except GitHubError as e:
         if e.status == 401 and _token_rejected(token):
+            # Useless from now on: drop it, so Git reads the library without
+            # it, and remember why for the next question.
+            partsync.delete_token()
+            c = partsync.load_config()
+            c["login_problem"] = "revoked"
+            c.pop("publish_mode", None)
+            partsync.save_config(c)
             return None, None, "revoked", str(e)
         return token, remembered, None, str(e)
     if not partsync.load_config().get("github_login"):
@@ -279,7 +300,7 @@ def logout(cfg):
     if login and token:  # also remove a login left by older versions
         _git_cred(cfg, "reject", {"protocol": "https", "host": HOST, "username": login, "password": token})
     cfg = partsync.load_config()
-    for k in ("github_login", "publish_mode"):
+    for k in ("github_login", "publish_mode", "login_problem"):
         cfg.pop(k, None)
     partsync.save_config(cfg)
 
@@ -317,11 +338,19 @@ def after_login(cfg, token):
     pull requests. Fills in the Git name/e-mail if they are missing."""
     me = whoami(token)
     save_token(cfg, me["login"], token)
-    mode = publish_mode(token)
+    try:
+        mode = publish_mode(token)
+    except GitHubError:  # logged in all the same: the mode is asked again before publishing
+        mode = partsync.load_config().get("publish_mode") or "direct"
+    fill_identity(cfg, me)
+    return me, mode
+
+
+def fill_identity(cfg, me):
+    """Name and e-mail for the commits, from the GitHub account, if Git has none."""
     if not partsync.git(cfg, "config", "user.email", check=False).stdout.strip():
         partsync.git(cfg, "config", "user.name", me["name"])
         partsync.git(cfg, "config", "user.email", me["email"])
-    return me, mode
 
 
 # --------------------------------------------------------------------------

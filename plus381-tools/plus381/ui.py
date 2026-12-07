@@ -195,7 +195,7 @@ def _same_repo(a, b):
     return norm(a) == norm(b)
 
 
-def do_setup(log, parts_dir, name, email, auto, repo=None):
+def do_setup(log, parts_dir, auto, repo=None):
     parts_dir = Path(parts_dir).expanduser()
     repo = (repo or "").strip() or partsync.REPO_URL
     gitexe = partsync.find_git()
@@ -204,12 +204,9 @@ def do_setup(log, parts_dir, name, email, auto, repo=None):
                        "macOS: install Xcode Command Line Tools or 'brew install git git-lfs'.\n"
                        "Linux: install git and git-lfs with your package manager.")
     log(f"Git: {gitexe}")
-    version = partsync.git_version(gitexe)
-    if version and version < partsync.MIN_GIT:
-        log(f"! This Git is version {version[0]}.{version[1]}. Publishing needs "
-            f"{partsync.MIN_GIT[0]}.{partsync.MIN_GIT[1]} or newer: install the current Git.")
     hidden = partsync._hidden()
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+    quiet, no_prompt = partsync.no_login_prompts({"repo_url": repo})
+    env = dict(os.environ, **quiet)
     r = subprocess.run([gitexe, "lfs", "version"], capture_output=True, text=True, **hidden)
     if r.returncode != 0:
         raise GitError("Git LFS is missing (needed for 3D models).\n\nmacOS: brew install git-lfs\n"
@@ -229,7 +226,7 @@ def do_setup(log, parts_dir, name, email, auto, repo=None):
             raise GitError(f"{parts_dir} is not empty. Choose an empty or new folder.")
         parts_dir.parent.mkdir(parents=True, exist_ok=True)
         log(f"Downloading {repo} to {parts_dir} ...")
-        r = subprocess.run([gitexe, "clone", repo, str(parts_dir)], capture_output=True,
+        r = subprocess.run([gitexe, *no_prompt, "clone", repo, str(parts_dir)], capture_output=True,
                            text=True, env=env, **hidden)
         if r.returncode != 0 or not (parts_dir / "categories.json").exists():
             _remove_tree(parts_dir)  # don't leave a half download behind
@@ -246,9 +243,6 @@ def do_setup(log, parts_dir, name, email, auto, repo=None):
         cfg.pop("publish_mode", None)
     cfg.update(parts_dir=str(parts_dir), git=gitexe, repo_url=repo)
     partsync.save_config(cfg)
-    if name and email:
-        publish.set_identity(cfg, name, email)
-        log(f"Commits will be signed as {name} <{email}>")
 
     problems = partsync.ensure_lib_tables(cfg["parts_dir"])
     for p in problems:
@@ -300,21 +294,9 @@ class SetupDialog(wx.Dialog):
         row.Add(self.folder, 1, wx.EXPAND | wx.RIGHT, PAD)
         row.Add(browse)
         g.Add(row, 1, wx.EXPAND)
-        name = email = ""
-        gitexe = partsync.find_git()
-        if gitexe:
-            r = lambda k: subprocess.run([gitexe, "config", "--global", k], capture_output=True, text=True,
-                                         **partsync._hidden()).stdout.strip()
-            name, email = r("user.name"), r("user.email")
-        g.Add(label(p, "Your name:"), 0, wx.ALIGN_CENTER_VERTICAL)
-        self.name = wx.TextCtrl(p, value=name)
-        g.Add(self.name, 1, wx.EXPAND)
-        g.Add(label(p, "GitHub e-mail:"), 0, wx.ALIGN_CENTER_VERTICAL)
-        self.email = wx.TextCtrl(p, value=email)
-        g.Add(self.email, 1, wx.EXPAND)
         s.Add(g, 0, wx.EXPAND | wx.ALL, PAD)
-        s.Add(label(p, "Name and e-mail are optional: they are filled in from your GitHub account when you "
-                       "first publish.", wrap=520), 0, wx.LEFT | wx.RIGHT, PAD)
+        s.Add(label(p, "No account is needed to use the parts. To publish parts you log in to GitHub once, "
+                       "from the Publish window; KiCad remembers it.", wrap=520), 0, wx.LEFT | wx.RIGHT, PAD)
 
         self.auto = wx.CheckBox(p, label="Check for new parts while KiCad is open (red dot on Library status)")
         self.auto.SetValue(True)
@@ -347,8 +329,8 @@ class SetupDialog(wx.Dialog):
         self.go.Disable()
         try:
             _, problems = run_busy(self, "Setting up (the first download can take a few minutes)...", do_setup,
-                                   self.append, self.folder.GetValue().strip(), self.name.GetValue().strip(),
-                                   self.email.GetValue().strip(), self.auto.GetValue(), self.repo.GetValue())
+                                   self.append, self.folder.GetValue().strip(), self.auto.GetValue(),
+                                   self.repo.GetValue())
         except Exception as e:  # noqa: BLE001
             self.append("ERROR: " + str(e))
             error(self, e, "Setup failed")
@@ -931,6 +913,12 @@ class PublishDialog(wx.Dialog):
         if login is False:
             return
         self.token, self.mode = login or (None, "direct")
+        if publish.identity_missing(self.cfg) and self.token:
+            try:
+                github.fill_identity(self.cfg, run_busy(self, "Reading your GitHub account...", github.whoami,
+                                                        self.token))
+            except Exception:  # noqa: BLE001 - asked below instead
+                log_error("reading the GitHub account for the commit name")
         if publish.identity_missing(self.cfg):
             name = wx.GetTextFromUser("Your name (shown next to your changes):", TITLE, parent=self)
             email = wx.GetTextFromUser("The e-mail of your GitHub account:", TITLE, parent=self)
@@ -955,11 +943,6 @@ class PublishDialog(wx.Dialog):
     def refused_hint(self):
         """What to do when GitHub refuses an upload (not "log in again":
         the login was checked just before)."""
-        version = partsync.git_version(partsync.git_exe(self.cfg))
-        if version and version < partsync.MIN_GIT:
-            return (f"Your Git is version {version[0]}.{version[1]}, which can't use the GitHub login "
-                    f"({partsync.MIN_GIT[0]}.{partsync.MIN_GIT[1]} or newer is needed). Install the current Git "
-                    "and run Library status > Run setup again.")
         if not getattr(self, "token", None):
             return "GitHub refused the upload. Open Library status > Log in to GitHub and try again."
         return ("GitHub refused the upload although your login is valid, so logging in again won't help. "
@@ -968,7 +951,7 @@ class PublishDialog(wx.Dialog):
 
     def ensure_login(self):
         """(token, mode) when logged in, None when in-plugin login isn't
-        configured (fall back to whatever login Git has), False if cancelled.
+        configured (Git then publishes without a login), False if cancelled.
         Only asks to log in when there is no usable saved login (see
         github.check_login), and says why."""
         if not github.client_id():
@@ -1060,8 +1043,9 @@ class LoginDialog(wx.Dialog):
         self.cancelled = False
         p = wx.Panel(self)
         s = wx.BoxSizer(wx.VERTICAL)
-        s.Add(label(p, "1. Click 'Open GitHub' (or go to " + github.device_page(start) + ")\n"
-                       "2. Enter this code and click Continue / Authorize:"), 0, wx.ALL, PAD)
+        s.Add(label(p, "GitHub opened in your browser (" + github.device_page(start) + ").\n"
+                       "Paste this code there (it is already copied) and click Continue, then Authorize:"),
+              0, wx.ALL, PAD)
         code = wx.StaticText(p, label=start["user_code"])
         f = code.GetFont()
         f.SetPointSize(f.GetPointSize() * 2)
@@ -1069,9 +1053,11 @@ class LoginDialog(wx.Dialog):
         s.Add(code, 0, wx.ALIGN_CENTER | wx.ALL, PAD * 2)
         self.status = label(p, "Waiting for you to approve in the browser...")
         s.Add(self.status, 0, wx.ALL, PAD)
+        s.Add(label(p, "This is the plugin's only login. KiCad continues by itself once you approve."),
+              0, wx.LEFT | wx.RIGHT, PAD)
         b = wx.BoxSizer(wx.HORIZONTAL)
         copy = wx.Button(p, label="Copy code")
-        open_ = wx.Button(p, label="Open GitHub")
+        open_ = wx.Button(p, label="Open GitHub again")
         cancel = wx.Button(p, wx.ID_CANCEL, label="Cancel")
         for btn in (copy, open_, cancel):
             b.Add(btn, 0, wx.LEFT, PAD)
@@ -1082,12 +1068,18 @@ class LoginDialog(wx.Dialog):
         open_.Bind(wx.EVT_BUTTON, self.on_open)
         self.Bind(wx.EVT_BUTTON, self.on_cancel, id=wx.ID_CANCEL)
         open_.SetDefault()
+        self.copy_code()
         threading.Thread(target=self.wait, daemon=True).start()
 
-    def on_copy(self, _):
+    def copy_code(self):
         if wx.TheClipboard.Open():
             wx.TheClipboard.SetData(wx.TextDataObject(self.start["user_code"]))
             wx.TheClipboard.Close()
+            return True
+        return False
+
+    def on_copy(self, _):
+        if self.copy_code():
             self.status.SetLabel("Code copied. Paste it on the GitHub page.")
 
     def on_open(self, _):
@@ -1114,8 +1106,8 @@ def login_dialog(parent, cfg):
     except github.GitHubError as e:
         error(parent, e, "Login not possible")
         return None
+    dlg = LoginDialog(parent, start)  # copies the code before the browser opens
     webbrowser.open(github.device_page(start))
-    dlg = LoginDialog(parent, start)
     dlg.ShowModal()
     token, err = dlg.token, dlg.err
     dlg.Destroy()
@@ -1154,16 +1146,32 @@ class StatusDialog(wx.Dialog):
                    ("Open library folder", lambda e: publish.open_folder(cfg["parts_dir"])),
                    ("Checking on/off", self.on_toggle), ("Run setup again", self.on_setup),
                    ("Log in to GitHub", self.on_login), ("Log out", self.on_logout)]
+        self.buttons = {}
         for text, fn in buttons:
-            btn = wx.Button(p, label=text)
+            btn = self.buttons[text] = wx.Button(p, label=text)
             btn.Bind(wx.EVT_BUTTON, fn)
             b.Add(btn, 0, wx.ALL, 3)
         b.Add(wx.Button(p, wx.ID_CANCEL, label="Close"), 0, wx.ALL, 3)
         s.Add(b, 0, wx.ALL, PAD - 3)
         p.SetSizer(s)
         s.Fit(self)
-        run_busy(parent, "Checking for new parts...", partsync.run_check, cfg)
+        self.login = (None, None, "none", "")
+        run_busy(parent, "Checking for new parts and your GitHub login...", self.look_at_github)
         self.refresh()
+
+    def look_at_github(self):
+        partsync.run_check(self.cfg)
+        self.check_login()
+
+    def check_login(self):
+        """Asks GitHub whether the saved login still works (only Log in or
+        Log out is offered, whichever makes sense)."""
+        try:
+            self.login = github.check_login(self.cfg)
+        except Exception as e:  # noqa: BLE001 - shown in the GitHub line
+            self.login = (partsync.load_token(), None, None, str(e))
+        if self.login[2]:
+            log_note(f"Library status: GitHub login {self.login[2]} {self.login[3]}".rstrip())
 
     def refresh(self, extra=""):
         cfg = self.cfg
@@ -1198,6 +1206,7 @@ class StatusDialog(wx.Dialog):
         if extra:
             lines += ["", extra]
         self.text.SetValue("\n".join(lines))
+        self.show_login_buttons(bool(self.login[0]))
 
     @staticmethod
     def updates_line(st):
@@ -1211,20 +1220,25 @@ class StatusDialog(wx.Dialog):
         return f"NEW PARTS WAITING: {what}  ->  click Update library"
 
     def github_line(self):
-        # From the saved login itself, not from the name in the settings.
-        c = partsync.load_config()
-        token, state, detail = partsync.token_state()
+        # What GitHub said about the saved login when this window opened.
+        token, mode, problem, detail = self.login
         if not token:
-            if state == "unreadable":
-                return f"the saved login can't be read ({detail}) - log in again to publish"
-            if c.get("github_login") and github.get_token(self.cfg):  # a login from a version before 0.6
-                return self.github_line()
-            return "not logged in (only needed to publish)"
-        how = "publishes via pull request" if c.get("publish_mode") == "pr" else "publishes directly"
-        return f"{c.get('github_login') or 'logged in'} ({how})"
+            return github.LOGIN_SHORT.get(problem, github.LOGIN_SHORT["none"])
+        c = partsync.load_config()
+        how = "publishes via pull request" if (mode or c.get("publish_mode")) == "pr" else "publishes directly"
+        who = c.get("github_login") or "logged in"
+        if detail:
+            return f"{who} ({how}; GitHub could not be asked just now: {detail.splitlines()[-1][:60]})"
+        return f"{who}, login works ({how})"
+
+    def show_login_buttons(self, logged_in):
+        self.buttons["Log in to GitHub"].Show(not logged_in)
+        self.buttons["Log out"].Show(logged_in)
+        self.panel.Layout()
 
     def on_login(self, _):
         login_dialog(self, self.cfg)
+        run_busy(self, "Checking your GitHub login...", self.check_login)
         self.refresh()
 
     def on_logout(self, _):
@@ -1239,6 +1253,7 @@ class StatusDialog(wx.Dialog):
             log_note("logged out of GitHub with the Log out button")
         except Exception as e:  # noqa: BLE001
             error(self, e)
+        self.login = (None, None, "none", "")
         self.refresh("Logged out of GitHub.")
 
     def on_sync(self, _):

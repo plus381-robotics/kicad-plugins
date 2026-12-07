@@ -311,7 +311,7 @@ def delete_token():
 GITHUB_WEB = os.environ.get("PLUS381_GITHUB_WEB", "https://github.com").rstrip("/")
 
 
-def _auth_env(cfg):
+def _auth_env(cfg, version=None):
     """Git settings (passed in the environment, never on the command line or
     in a config file) that send the saved login to GitHub for this command.
     Only to GitHub: a library repository on another server never gets it."""
@@ -321,22 +321,50 @@ def _auth_env(cfg):
     import base64
     login = cfg.get("github_login") or "x-access-token"
     basic = base64.b64encode(f"{login}:{token}".encode()).decode()
+    key, value = f"http.{GITHUB_WEB}/.extraheader", f"AUTHORIZATION: basic {basic}"
+    if version and version < MIN_GIT:
+        # Older Git only reads settings from the environment in this form.
+        old = os.environ.get("GIT_CONFIG_PARAMETERS", "")
+        return {"GIT_CONFIG_PARAMETERS": (old + " " if old else "") + f"'{key}={value}'"}
     n = int(os.environ.get("GIT_CONFIG_COUNT", "0"))
-    return {"GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": f"http.{GITHUB_WEB}/.extraheader",
-            f"GIT_CONFIG_VALUE_{n}": f"AUTHORIZATION: basic {basic}"}
+    return {"GIT_CONFIG_COUNT": str(n + 1), f"GIT_CONFIG_KEY_{n}": key, f"GIT_CONFIG_VALUE_{n}": value}
 
 
-MIN_GIT = (2, 31)  # the first Git that can be handed the login through its environment
+def no_login_prompts(cfg=None):
+    """(environment, "-c" options) that keep Git from asking for a login
+    itself: no Git Credential Manager / GitHub Desktop / keychain window and
+    no password prompt. The plugin's own login is the only one; without it
+    Git reads the public library anonymously. A library on another server
+    keeps the user's own Git credentials (the plugin's login is only for
+    GitHub)."""
+    if cfg is not None and not _on_github(repo_url(cfg)):
+        return {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "auto"}, []
+    env = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GIT_ASKPASS": "", "SSH_ASKPASS": ""}
+    return env, ["-c", "credential.helper=", "-c", "credential.interactive=false"]
+
+
+def _on_github(url):
+    from urllib.parse import urlparse
+    return urlparse(url).netloc.lower() == urlparse(GITHUB_WEB).netloc.lower()
+
+
+MIN_GIT = (2, 31)  # the first Git that reads GIT_CONFIG_COUNT (older ones get GIT_CONFIG_PARAMETERS)
+
+
+_versions = {}
 
 
 def git_version(exe):
     """(major, minor) of a Git program, or None if it can't be asked."""
+    if exe in _versions:
+        return _versions[exe]
     try:
         out = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30, **_hidden()).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
     m = re.search(r"(\d+)\.(\d+)", out)
-    return (int(m.group(1)), int(m.group(2))) if m else None
+    _versions[exe] = (int(m.group(1)), int(m.group(2))) if m else None
+    return _versions[exe]
 
 
 def git_exe(cfg):
@@ -352,16 +380,20 @@ def git_exe(cfg):
     return exe
 
 
+# GitHub refused the login. "could not read Username": GitHub answered 401
+# and Git, not allowed to ask for a login itself, gave up.
 _AUTH_FAILED = re.compile(r"authentication failed|invalid username or password|bad credentials|"
-                          r"returned error: 40[13]", re.I)
+                          r"returned error: 40[13]|could not read (username|password)|"
+                          r"terminal prompts disabled", re.I)
 
 
 def git(cfg, *args, check=True, timeout=600):
     exe = git_exe(cfg)
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="auto")
-    auth = _auth_env(cfg)
+    quiet, opts = no_login_prompts(cfg)
+    env = dict(os.environ, **quiet)
+    auth = _auth_env(cfg, git_version(exe))
     # core.quotepath: file names with non-ASCII letters are printed as they are.
-    cmd = [exe, "-C", cfg["parts_dir"], "-c", "core.quotepath=false", *args]
+    cmd = [exe, "-C", cfg["parts_dir"], "-c", "core.quotepath=false", *opts, *args]
     name = next((a for a in args if not a.startswith("-") and "=" not in a), args[0])  # "fetch", "push", ...
 
     def run(extra):
@@ -374,7 +406,7 @@ def git(cfg, *args, check=True, timeout=600):
 
     r = run(auth)
     if r.returncode != 0 and auth and name != "push" and _AUTH_FAILED.search(r.stderr or ""):
-        # The saved GitHub login was revoked: reading a public library
+        # GitHub no longer accepts the saved login: reading a public library
         # doesn't need one, so don't let it block getting new parts.
         r = run({})
     if check and r.returncode != 0:
@@ -770,8 +802,13 @@ def sync(cfg, push=True):
         if behind and not ahead:
             r = git(cfg, "merge", "--ff-only", "--quiet", f"origin/{BRANCH}", check=False)
             if r.returncode != 0:
-                st.update(ok=False, message="New parts are waiting, but they touch files you are editing. "
-                                            "Publish or undo your changes to get them.")
+                incoming = {path for _, path in diff_files(cfg, "HEAD", f"origin/{BRANCH}")}
+                both = sorted(os.path.basename(path) for _, path in dirty if path in incoming)
+                st.update(ok=False, message=(
+                    f"New parts are waiting, but they touch files you are editing: {', '.join(both)}. Publish "
+                    "or undo your changes to these files to get them; your other changes are not in the way."
+                    if both else "New parts are waiting, but they touch files you are editing. Publish or "
+                    "undo your changes to get them."))
         elif behind and ahead:
             if dirty:
                 st.update(ok=False, message="Waiting: you have unpublished changes. Publish them to sync.")
